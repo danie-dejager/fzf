@@ -9,6 +9,7 @@ import (
 	"testing"
 	"text/template"
 
+	"github.com/junegunn/fzf/src/tui"
 	"github.com/junegunn/fzf/src/util"
 )
 
@@ -555,6 +556,42 @@ func TestExtractPassthroughs(t *testing.T) {
 	}
 }
 
+func TestIsSafePassThrough(t *testing.T) {
+	for _, seq := range []string{
+		"\x1b_Ga=T,f=100,m=1;iVBORw0KGgo=\x1b\\",
+		"\x1b_Gm=0;AAAA\x1b\\\r",
+		"\x1bP0;1;0q#0;2;0;0;0#0~~@@vv@@~~@-\x1b\\",
+		"\x1b]1337;File=inline=1;size=4:AAAA\a",
+		"\x1b]1337;File=inline=1:AAAA\x1b\\",
+		"\x1bPtmux;\x1b\x1b_Ga=T,U=1,f=32;AAAA\x1b\x1b\\\x1b\\",
+		"\x1bPtmux;\x1b\x1bP0;1;0q#0~~\x1b\x1b\\\x1b\\",
+		"\x1bPtmux;\x1b\x1b]1337;File=inline=1:AAAA\a\x1b\\",
+	} {
+		if !isSafePassThrough(seq) {
+			t.Errorf("should be safe: %q", seq)
+		}
+	}
+	for _, seq := range []string{
+		"\x1b_G\x1b[1;1H\x1b[2KFAKE\x1b\\",
+		"\x1b_G\x1b[5n\x1b\\",
+		"\x1b_Ga=T;AA\x18\rFAKE\x1b\\",
+		"\x1bP0;1;0q#0~~\x1b[5n\x1b\\",
+		"\x1b]1337;File=inline=1:AA\x1b[5n\a",
+		"\x1b]1337;File=inline=1:AA\u009b5n\a",
+		"\x1b_Ga=T;AA\x9b5n\x1b\\", // Raw C1 byte
+		"\x1bP0;1;0q#0~~é\x1b\\",
+		// Single ESC inside the tmux wrapper
+		"\x1bPtmux;\x1b\x1b_GAA\x1b[5n\x1b\x1b\\\x1b\\",
+		// Not an image
+		"\x1bPtmux;\x1b\x1b]52;c;Zm9v\a\x1b\\",
+		"\x1bPtmux;\x1b\x1bbar\x1b\\",
+	} {
+		if isSafePassThrough(seq) {
+			t.Errorf("should not be safe: %q", seq)
+		}
+	}
+}
+
 func TestWrapPassThrough(t *testing.T) {
 	for _, passThrough := range []string{
 		"\x1bPtmux;\x1b\x1b_Ga=d,d=A\x1b\x1b\\\x1b\\", // Already wrapped
@@ -581,6 +618,75 @@ func TestWrapPassThrough(t *testing.T) {
 		if got := wrapPassThrough(test.input, true); got != test.want {
 			t.Errorf("expected %q, got %q", test.want, got)
 		}
+	}
+}
+
+type previewTextWindow struct {
+	tui.Window
+	line, column int
+	text         strings.Builder
+}
+
+func (*previewTextWindow) Width() int { return 40 }
+func (w *previewTextWindow) X() int   { return w.column }
+func (w *previewTextWindow) Y() int   { return w.line }
+
+func (w *previewTextWindow) Move(y, x int) {
+	w.line, w.column = y, x
+}
+
+func (w *previewTextWindow) MoveAndClear(y, x int) {
+	w.Move(y, x)
+}
+
+func (w *previewTextWindow) Fill(text string) tui.FillReturn {
+	if text == "\n" {
+		w.Move(w.line+1, 0)
+	} else {
+		w.text.WriteString(text)
+	}
+	return tui.FillContinue
+}
+
+func (w *previewTextWindow) CFill(_, _, _ tui.Color, _ tui.Attr, text string) tui.FillReturn {
+	return w.Fill(text)
+}
+
+type previewTextRenderer struct {
+	tui.Renderer
+	sequences []string
+}
+
+func (r *previewTextRenderer) PassThrough(seq string) {
+	r.sequences = append(r.sequences, seq)
+}
+
+func TestPreviewWrappedImageWithUnknownPixelHeight(t *testing.T) {
+	for _, tc := range []struct {
+		name, sequence string
+		reserveWindow  bool
+	}{
+		{"Kitty placeholder", "\x1bPtmux;\x1b\x1b_Ga=T,U=1,f=32;AAAA\x1b\x1b\\\x1b\\", false},
+		{"Sixel", "\x1bP0;1;0q#0~~\x1b\\", true},
+		{"wrapped Sixel", "\x1bPtmux;\x1b\x1bP0;1;0q#0~~\x1b\x1b\\\x1b\\", true},
+		{"iTerm", "\x1b]1337;File=inline=1:AAAA\a", true},
+		{"wrapped iTerm", "\x1bPtmux;\x1b\x1b]1337;File=inline=1:AAAA\a\x1b\\", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			window := &previewTextWindow{}
+			renderer := &previewTextRenderer{}
+			terminal := &Terminal{pwindow: window, tui: renderer, theme: tui.EmptyTheme, activePreviewOpts: &previewOpts{}}
+			const placeholder = "preview placeholder"
+
+			terminal.renderPreviewText(3, []string{tc.sequence, placeholder}, 0, false)
+
+			if len(renderer.sequences) != 1 || renderer.sequences[0] != tc.sequence {
+				t.Errorf("preview should pass through the image sequence once, got %q", renderer.sequences)
+			}
+			if got := strings.Contains(window.text.String(), placeholder); got == tc.reserveWindow {
+				t.Errorf("placeholder visible = %v, want %v", got, !tc.reserveWindow)
+			}
+		})
 	}
 }
 

@@ -8,6 +8,16 @@ CHANGELOG
 - [vim] Fixed the popup window being cropped on Windows when the first redraw after starting the terminal is delayed (#4957) (@FanXiangTM)
 - Fixed a character under the cursor being erased on Terminal.app when fzf starts (#4963) (@nhooyr)
 - [bash] Fixed CTRL-R showing the oldest history entry with an extra empty line and not removing it as a duplicate (#4962) (@GladTechInfo)
+- Fixed Kitty image preview showing nothing in a tmux popup when the image command is wrapped for tmux (#4972) (@jipeng6036-del)
+- Fixed `--preview-window follow` not scrolling to the end when the new preview command takes a while to print its first line
+- Security fixes
+    - fzf-tmux uses `LINES` and `COLUMNS` only when they are numeric, and accepts a letter only for `-x` and `-y`
+    - `install` builds in a private temporary `GOPATH`
+    - `--tmux` proxy mode no longer splits the `become` command on a NUL character
+    - Hyperlinks with control characters, and image sequences in the preview with control characters, are ignored
+    - `fzf-preview.sh` no longer reads a file name starting with `-` as an option
+    - `--tmux` and fzf-tmux escape the current directory passed to tmux, which could run a command through tmux format expansion (GHSA-c5fc-fwm2-h5g6)
+    - Reported by @manus-use, @manus-pi, @gosusnkr, and @w116tjb
 
 0.75.0
 ------

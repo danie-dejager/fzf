@@ -161,6 +161,7 @@ type waitState struct {
 
 type previewer struct {
 	version    int64
+	pending    bool // No output of the current version displayed yet
 	lines      []string
 	offset     int
 	scrollable bool
@@ -1173,7 +1174,7 @@ func NewTerminal(opts *Options, eventBox *util.EventBox, executor *util.Executor
 		initialPreviewOpts: opts.Preview,
 		previewOpts:        opts.Preview,
 		activePreviewOpts:  &opts.Preview,
-		previewer:          previewer{0, []string{}, 0, false, true, disabledState, "", []bool{}, [2]int{0, 0}},
+		previewer:          previewer{0, false, []string{}, 0, false, true, disabledState, "", []bool{}, [2]int{0, 0}},
 		previewed:          previewed{0, 0, 0, false, false, false, false},
 		previewBox:         previewBox,
 		eventBox:           eventBox,
@@ -4824,6 +4825,42 @@ func wrapPassThrough(passThrough string, tmux bool) string {
 	return "\x1bPtmux;" + strings.ReplaceAll(passThrough, "\x1b", "\x1b\x1b") + "\x1b\\" + suffix
 }
 
+// Whether the sequence is an image sequence with nothing else in it. It is
+// written to the terminal as is, and image data is printable ASCII, so any
+// other byte in the body could only be meant to draw outside the preview
+// window or to make the terminal reply
+func isSafePassThrough(passThrough string) bool {
+	seq := strings.TrimSuffix(passThrough, "\r")
+	if inner, ok := strings.CutPrefix(seq, "\x1bPtmux;"); ok {
+		inner = strings.TrimSuffix(inner, "\x1b\\")
+		// Every ESC is doubled
+		if strings.Contains(strings.ReplaceAll(inner, "\x1b\x1b", ""), "\x1b") {
+			return false
+		}
+		seq = strings.ReplaceAll(inner, "\x1b\x1b", "\x1b")
+	}
+	var body string
+	var ok bool
+	if after, found := strings.CutPrefix(seq, "\x1b_G"); found {
+		body, ok = strings.CutSuffix(after, "\x1b\\")
+	} else if sixelBeginRegex.MatchString(seq) {
+		body, ok = strings.CutSuffix(seq[2:], "\x1b\\")
+	} else if after, found := strings.CutPrefix(seq, "\x1b]1337;"); found {
+		if body, ok = strings.CutSuffix(after, "\a"); !ok {
+			body, ok = strings.CutSuffix(after, "\x1b\\")
+		}
+	}
+	if !ok {
+		return false
+	}
+	for i := 0; i < len(body); i++ {
+		if body[i] < 0x20 || body[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
 // Whether the sequence draws an image. Kitty commands that only transmit or
 // delete do not
 func isImagePassThrough(passThrough string) bool {
@@ -5080,6 +5117,7 @@ Loop:
 		}
 
 		passThroughs, line := extractPassThroughs(line)
+		passThroughs = slices.DeleteFunc(passThroughs, func(s string) bool { return !isSafePassThrough(s) })
 		line = strings.TrimLeft(strings.TrimRight(line, "\r\n"), "\r")
 
 		if lineNo >= height || t.pwindow.Y() == height-1 && t.pwindow.X() > 0 {
@@ -5097,8 +5135,13 @@ Loop:
 			for idx, passThrough := range passThroughs {
 				// Handling Sixel/iTerm image
 				requiredLines := 0
-				isSixel := strings.HasPrefix(passThrough, "\x1bP")
-				isItermImage := strings.HasPrefix(passThrough, "\x1b]1337;")
+				imageSequence := passThrough
+				// A tmux wrapper doubles the ESC that starts the inner sequence.
+				if inner, wrapped := strings.CutPrefix(passThrough, "\x1bPtmux;\x1b"); wrapped {
+					imageSequence = inner
+				}
+				isSixel := sixelBeginRegex.MatchString(imageSequence)
+				isItermImage := strings.HasPrefix(imageSequence, "\x1b]1337;")
 				isImage := isSixel || isItermImage
 				if isImage {
 					t.previewed.wipe = true
@@ -6802,8 +6845,9 @@ func (t *Terminal) Loop() error {
 						return
 					case reqPreviewDisplay:
 						result := value.(previewResult)
-						if t.previewer.version != result.version {
+						if t.previewer.version != result.version || t.previewer.pending {
 							t.previewer.version = result.version
+							t.previewer.pending = false
 							t.previewer.following.Force(t.activePreviewOpts.follow)
 							if t.previewer.following.Enabled() {
 								t.previewer.offset = 0
@@ -6820,7 +6864,10 @@ func (t *Terminal) Loop() error {
 					case reqPreviewRefresh:
 						t.printPreview()
 					case reqPreviewDelayed:
-						t.previewer.version = value.(int64)
+						if version := value.(int64); t.previewer.version != version {
+							t.previewer.version = version
+							t.previewer.pending = true
+						}
 						t.printPreviewDelayed()
 					case reqPrintQuery:
 						exit(func() int {
@@ -7189,7 +7236,7 @@ func (t *Terminal) Loop() error {
 					}
 
 					if len(t.proxyScript) > 0 {
-						data := strings.Join(append([]string{command}, t.environ()...), "\x00")
+						data := becomeRecords(command, t.environ())
 						os.WriteFile(t.proxyScript+becomeSuffix, []byte(data), 0600)
 						req(reqBecome)
 					} else {
