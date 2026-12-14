@@ -282,6 +282,7 @@ type Terminal struct {
 	separatorLen         int
 	separatorAuto        bool
 	spinner              []string
+	spinnerWidth         int
 	promptString         string
 	prompt               func()
 	promptLen            int
@@ -313,6 +314,7 @@ type Terminal struct {
 	queryLen             [2]int
 	layout               layoutType
 	fullscreen           bool
+	zoomed               bool
 	keepRight            bool
 	hscroll              bool
 	hscrollOff           int
@@ -478,6 +480,7 @@ type Terminal struct {
 	clickFooterColumn    int
 	proxyScript          string
 	setNativeLabel       func(string)
+	paneZoomer           paneZoomer
 	numLinesCache        map[int32]numLinesCacheValue
 	raw                  bool
 	lastActivity         time.Time
@@ -636,6 +639,7 @@ const (
 	actToggleHeader
 	actToggleWrap
 	actToggleWrapWord
+	actToggleZoom
 	actToggleMultiLine
 	actToggleHscroll
 	actToggleRaw
@@ -905,6 +909,7 @@ func defaultKeymap() map[tui.Event][]*action {
 	}
 	add(tui.CtrlSlash, actToggleWrapWord)
 	addEvent(tui.AltKey('/'), actToggleWrapWord)
+	addEvent(tui.AltKey('z'), actToggleZoom)
 
 	addEvent(tui.AltKey('b'), actBackwardWord)
 	add(tui.ShiftLeft, actBackwardWord)
@@ -969,6 +974,23 @@ func makeSpinner(unicode bool) []string {
 		return []string{`⠋`, `⠙`, `⠹`, `⠸`, `⠼`, `⠴`, `⠦`, `⠧`, `⠇`, `⠏`}
 	}
 	return []string{`-`, `\`, `|`, `/`, `-`, `\`, `|`, `/`}
+}
+
+// Each grapheme cluster is a frame. Narrower frames are padded to the width of
+// the widest one.
+func parseSpinner(str string) ([]string, int) {
+	frames := []string{}
+	width := 0
+	gr := uniseg.NewGraphemes(str)
+	for gr.Next() {
+		frame := string(gr.Runes())
+		frames = append(frames, frame)
+		width = max(width, uniseg.StringWidth(frame))
+	}
+	for idx, frame := range frames {
+		frames[idx] = frame + strings.Repeat(" ", width-uniseg.StringWidth(frame))
+	}
+	return frames, width
 }
 
 func evaluateHeight(opts *Options, termHeight int) int {
@@ -1062,7 +1084,6 @@ func NewTerminal(opts *Options, eventBox *util.EventBox, executor *util.Executor
 		infoPrefix:         opts.InfoPrefix,
 		ghost:              opts.Ghost,
 		separator:          nil,
-		spinner:            makeSpinner(opts.Unicode),
 		promptString:       opts.Prompt,
 		queryLen:           [2]int{0, 0},
 		layout:             opts.Layout,
@@ -1164,6 +1185,7 @@ func NewTerminal(opts *Options, eventBox *util.EventBox, executor *util.Executor
 		printsep:           opts.PrintSep,
 		proxyScript:        opts.ProxyScript,
 		setNativeLabel:     nativeLabelSetter(),
+		paneZoomer:         newPaneZoomer(),
 		merger:             em,
 		passMerger:         em,
 		resultMerger:       em,
@@ -1208,6 +1230,11 @@ func NewTerminal(opts *Options, eventBox *util.EventBox, executor *util.Executor
 		wait: waitState{searching: true}}
 	if opts.AcceptNth != nil {
 		t.acceptNth = opts.AcceptNth(t.delimiter)
+	}
+	if opts.Spinner == nil {
+		t.spinner, t.spinnerWidth = makeSpinner(opts.Unicode), 1
+	} else {
+		t.spinner, t.spinnerWidth = parseSpinner(*opts.Spinner)
 	}
 
 	baseTheme := opts.BaseTheme
@@ -3507,8 +3534,13 @@ func (t *Terminal) printInfoImpl() {
 			idx := (time.Now().UnixNano() % (duration * int64(len(t.spinner)))) / duration
 			t.window.CPrint(tui.ColSpinner, t.spinner[idx])
 		} else {
-			t.window.Print(" ") // Clear spinner
+			t.window.Print(strings.Repeat(" ", t.spinnerWidth)) // Clear spinner
 		}
+	}
+	// Space for the spinner and a margin column
+	spinnerLen := 0
+	if t.spinnerWidth > 0 {
+		spinnerLen = t.spinnerWidth + 1
 	}
 	printInfoPrefix := func() {
 		str := t.infoPrefix
@@ -3603,9 +3635,11 @@ func (t *Terminal) printInfoImpl() {
 		if !move(line+1, 0, separatorLen == 0) {
 			return
 		}
-		printSpinner()
-		t.window.Print(" ") // Margin
-		pos = 2
+		if spinnerLen > 0 {
+			printSpinner()
+			t.window.Print(" ") // Margin
+		}
+		pos = spinnerLen
 	case infoRight:
 		if !move(line+1, 0, false) {
 			return
@@ -3618,10 +3652,10 @@ func (t *Terminal) printInfoImpl() {
 	}
 
 	if t.infoStyle == infoRight {
+		spinning := t.reading && spinnerLen > 0
 		maxWidth := t.window.Width() - 1
-		if t.reading {
-			// Need space for spinner and a margin column
-			maxWidth -= 2
+		if spinning {
+			maxWidth -= spinnerLen
 		}
 		var fillLength int
 		if outputPrinter == nil {
@@ -3630,9 +3664,9 @@ func (t *Terminal) printInfoImpl() {
 		} else {
 			fillLength = t.window.Width() - outputLen - 2
 		}
-		if t.reading {
-			if fillLength >= 2 {
-				printSeparator(fillLength-2, true)
+		if spinning {
+			if fillLength >= spinnerLen {
+				printSeparator(fillLength-spinnerLen, true)
 			}
 			printSpinner()
 			t.window.Print(" ")
@@ -3653,16 +3687,16 @@ func (t *Terminal) printInfoImpl() {
 	if t.infoStyle == infoInlineRight {
 		if len(t.infoPrefix) == 0 {
 			move(line, pos, false)
-			newPos := max(pos, t.window.Width()-outputLen-3)
+			newPos := max(pos, t.window.Width()-outputLen-spinnerLen-1)
 			t.window.Print(strings.Repeat(" ", newPos-pos))
 			pos = newPos
-			if pos < t.window.Width() {
+			if spinnerLen > 0 && pos+t.spinnerWidth <= t.window.Width() {
 				printSpinner()
-				pos++
-			}
-			if pos < t.window.Width()-1 {
-				t.window.Print(" ")
-				pos++
+				pos += t.spinnerWidth
+				if pos < t.window.Width()-1 {
+					t.window.Print(" ")
+					pos++
+				}
 			}
 		} else {
 			move(line, pos, false)
@@ -3680,10 +3714,10 @@ func (t *Terminal) printInfoImpl() {
 	} else {
 		outputPrinter(t.window, maxWidth)
 	}
-	if t.infoStyle == infoInline && outputLen < maxWidth-1 && t.reading {
+	if t.infoStyle == infoInline && t.reading && spinnerLen > 0 && outputLen+t.spinnerWidth < maxWidth {
 		t.window.Print(" ")
 		printSpinner()
-		outputLen += 2
+		outputLen += spinnerLen
 	}
 
 	if t.infoStyle == infoInlineRight {
@@ -5755,7 +5789,21 @@ func replacePlaceholder(params replacePlaceholderParams) (string, []string) {
 	return replaced, tempFiles
 }
 
+func (t *Terminal) closeTui() {
+	if t.zoomed && !t.cleanExit {
+		// Leave the final screen in the original area
+		t.zoomed = false
+		t.fullRedraw()
+		t.flush()
+	}
+	if t.paneZoomer != nil {
+		t.paneZoomer.restore()
+	}
+	t.tui.Close()
+}
+
 func (t *Terminal) fullRedraw() {
+	t.tui.Zoom(t.zoomed)
 	t.tui.Clear()
 	t.tui.Refresh()
 	t.printAll()
@@ -6455,6 +6503,22 @@ func (t *Terminal) Loop() error {
 					}
 				}
 			}()
+
+			// The suspend action queues reqReinit right after SIGTSTP, so it
+			// can be handled before the process actually stops. The shell
+			// then takes the terminal back, and nothing sets it up again.
+			contChan := make(chan os.Signal, 1)
+			notifyOnCont(ctx, contChan)
+			go func() {
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-contChan:
+						t.reqBox.Set(reqReinit, nil)
+					}
+				}
+			}()
 		}
 
 		t.mutex.Lock()
@@ -6698,7 +6762,7 @@ func (t *Terminal) Loop() error {
 			if t.listener != nil {
 				t.listener.Close()
 			}
-			t.tui.Close()
+			t.closeTui()
 			code = getCode()
 			if code <= ExitNoMatch && t.history != nil {
 				t.history.append(string(t.input))
@@ -7230,7 +7294,7 @@ func (t *Terminal) Loop() error {
 				if valid {
 					// We do not remove temp files in this case
 					command, _ := t.replacePlaceholder(a.a, false, string(t.input), list)
-					t.tui.Close()
+					t.closeTui()
 					if t.history != nil {
 						t.history.append(string(t.input))
 					}
@@ -7810,6 +7874,14 @@ func (t *Terminal) Loop() error {
 				}
 			case actClearScreen:
 				req(reqFullRedraw)
+			case actToggleZoom:
+				if !t.fullscreen {
+					// Fires the resize event, like the floating pane case below
+					t.zoomed = !t.zoomed
+					req(reqResize)
+				} else if t.paneZoomer != nil {
+					go t.paneZoomer.toggle()
+				}
 			case actClearQuery:
 				t.input = []rune{}
 				t.cx = 0
@@ -8156,6 +8228,8 @@ func (t *Terminal) Loop() error {
 			case actSigStop:
 				p, err := os.FindProcess(os.Getpid())
 				if err == nil {
+					// The shell should print to the main screen
+					t.tui.Zoom(false)
 					t.tui.Clear()
 					t.tui.Pause(t.fullscreen)
 					notifyStop(p)
