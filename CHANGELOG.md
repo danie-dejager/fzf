@@ -1,6 +1,16 @@
 CHANGELOG
 =========
 
+0.76.1
+------
+- Fixed spaces before an image in the preview window being ignored, e.g. with `chafa --align hcenter` (#4984)
+    - The image is moved left if needed, so that it stays inside the preview window
+    - To center an image with chafa in a preview window narrower than the terminal, set `--view-size` to the size of the preview window
+      ```sh
+      fzf --preview 'chafa --view-size ${FZF_PREVIEW_COLUMNS}x${FZF_PREVIEW_LINES} --align hcenter {}'
+      ```
+- Fixed the preview window showing a scroll indicator after a full-height image when only blank lines or escape sequences follow it (e.g. `chafa -f iterm`)
+
 0.76.0
 ------
 - Added `toggle-zoom` action to switch between the `--height` area and full screen (#4983)
